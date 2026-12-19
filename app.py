@@ -24,9 +24,7 @@ from sklearn.metrics import (
     silhouette_score,
 )
 from sklearn.mixture import GaussianMixture
-from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
 from sklearn.preprocessing import StandardScaler
-from sklearn.tree import DecisionTreeClassifier
 
 st.set_page_config(
     page_title="Dashboard Segmentasi Pelanggan Mall",
@@ -305,8 +303,6 @@ def fmt(x, d=1):
 RANDOM_STATE = 42
 APP_DIR = Path(__file__).parent
 FEATURES = ["Annual_Income", "Spending_Score"]
-DT_FEATURES = ["Age", "Annual_Income", "Spending_Score", "Gender_Male"]
-DT_LABELS = {"Age": "Usia", "Annual_Income": "Pendapatan", "Spending_Score": "Spending", "Gender_Male": "Laki-laki"}
 
 
 def find_data_file():
@@ -390,16 +386,12 @@ def fit_models(path: str):
     }
     agree = float(((labels == hc) & (labels == gl)).mean())
 
-    # Decision Tree
-    Xd = df[DT_FEATURES]
-    Xtr, Xte, ytr, yte = train_test_split(Xd, labels, test_size=0.3, stratify=labels, random_state=RANDOM_STATE)
-    tree_eval = DecisionTreeClassifier(max_depth=3, random_state=RANDOM_STATE).fit(Xtr, ytr)
-    cv = cross_val_score(DecisionTreeClassifier(max_depth=3, random_state=RANDOM_STATE), Xd, labels,
-                         cv=StratifiedKFold(5, shuffle=True, random_state=RANDOM_STATE))
-    tree = DecisionTreeClassifier(max_depth=3, random_state=RANDOM_STATE).fit(Xd, labels)
+    # pusat segmen K-Means (dalam satuan asli dan terstandardisasi)
+    inv = {v: k for k, v in km_map.items()}
+    centers_z = np.array([km.cluster_centers_[inv[c]] for c in range(5)])
+    centers = pd.DataFrame(scaler.inverse_transform(centers_z), columns=FEATURES)
     return dict(scaler=scaler, km=km, km_map=km_map, labels=labels, seg_of=seg_of, gm=gm, gmm_map=gmm_map,
-                metrics=metrics, ari=ari, agree=agree, tree=tree, acc=tree_eval.score(Xte, yte),
-                cv=(cv.mean(), cv.std()), importance=dict(zip(DT_FEATURES, tree.feature_importances_)))
+                metrics=metrics, ari=ari, agree=agree, centers=centers, centers_z=centers_z)
 
 
 @st.cache_resource
@@ -435,53 +427,10 @@ def predict_segment(M, age, gender, income, spend):
     return c, P
 
 
-def tree_path(M, age, gender, income, spend):
-    t = M["tree"]
-    x = pd.DataFrame([[age, 1 if gender == "Laki-laki" else 0, income, spend]],
-                     columns=["Age", "Gender_Male", "Annual_Income", "Spending_Score"])[DT_FEATURES]
-    node_ids = t.decision_path(x).indices
-    tt = t.tree_
-    parts = []
-    for n in node_ids:
-        if tt.children_left[n] == -1:
-            continue
-        f = DT_FEATURES[tt.feature[n]]
-        thr = tt.threshold[n]
-        op = "≤" if x.iloc[0][f] <= thr else ">"
-        parts.append(f"{DT_LABELS[f]} {op} {thr:.1f}")
-    return " DAN ".join(parts)
-
-
-def tree_rules(M):
-    t = M["tree"]
-    tt = t.tree_
-    rows = []
-
-    def walk(node, conds):
-        if tt.children_left[node] == -1:
-            c = int(t.classes_[np.argmax(tt.value[node][0])])
-            b = {}
-            for f, op, thr in conds:
-                lo, hi = b.get(f, (-np.inf, np.inf))
-                b[f] = (lo, min(hi, thr)) if op == "<=" else (max(lo, thr), hi)
-            txt = []
-            for f, (lo, hi) in b.items():
-                if lo > -np.inf and hi < np.inf:
-                    txt.append(f"{lo:g} < {f} ≤ {hi:g}")
-                elif hi < np.inf:
-                    txt.append(f"{f} ≤ {hi:g}")
-                else:
-                    txt.append(f"{f} > {lo:g}")
-            rows.append({"Aturan": " DAN ".join(txt), "Segmen": SEG_SHORT[M["seg_of"][c]],
-                         "Pelanggan": int(tt.n_node_samples[node])})
-            return
-        f = DT_LABELS[DT_FEATURES[tt.feature[node]]]
-        thr = round(float(tt.threshold[node]), 1)
-        walk(tt.children_left[node], conds + [(f, "<=", thr)])
-        walk(tt.children_right[node], conds + [(f, ">", thr)])
-
-    walk(0, [])
-    return pd.DataFrame(rows)
+def centroid_distances(M, income, spend):
+    """Jarak Euclidean (data terstandardisasi) dari pelanggan ke setiap pusat segmen K-Means."""
+    z = M["scaler"].transform(pd.DataFrame([[income, spend]], columns=FEATURES))[0]
+    return np.sqrt(((M["centers_z"] - z) ** 2).sum(axis=1))
 
 
 def to_excel(sheets: dict) -> bytes:
@@ -551,7 +500,7 @@ with st.sidebar:
         f'<div class="sc-r"><span>Pelanggan</span><b>{len(df)}</b></div>'
         f'<div class="sc-r"><span>Segmen</span><b>{df["Segmen"].nunique()}</b></div>'
         f'<div class="sc-r"><span>Sama di 3 metode</span><b>{M["agree"] * 100:.0f}%</b></div>'
-        f'<div class="sc-r"><span>Akurasi Decision Tree</span><b>{M["acc"]:.2f}</b></div></div>',
+        f'<div class="sc-r"><span>Silhouette K-Means</span><b>{M["metrics"]["K-Means"]["Silhouette"]:.3f}</b></div></div>',
         unsafe_allow_html=True,
     )
     st.markdown(
@@ -1116,9 +1065,15 @@ elif page == "prediksi":
                 fig.update_yaxes(title="Spending")
                 show(style(fig, height=230, showlegend=False))
         with st.container(key="card_rule"):
-            card_header("Alasan (aturan Decision Tree)")
-            st.markdown(f'<div class="rule">JIKA {tree_path(M, age, gender, income, spend)} '
-                        f'→ <b>{SEG_SHORT[M["seg_of"][int(M["tree"].predict(pd.DataFrame([[age, income, spend, 1 if gender == "Laki-laki" else 0]], columns=["Age", "Annual_Income", "Spending_Score", "Gender_Male"])[DT_FEATURES])[0])]]}</b></div>',
+            card_header("Alasan (pusat segmen K-Means terdekat)")
+            dist = centroid_distances(M, income, spend)
+            o = np.argsort(dist)
+            c1, c2 = int(o[0]), int(o[1])
+            cen = M["centers"]
+            st.markdown(f'<div class="rule">Pelanggan ini paling dekat ke pusat <b>{SEG_SHORT[M["seg_of"][c1]]}</b> '
+                        f'(pendapatan {cen.loc[c1, "Annual_Income"]:.1f} k$, spending {cen.loc[c1, "Spending_Score"]:.1f}; '
+                        f'jarak {dist[c1]:.2f}). Pusat terdekat berikutnya: {SEG_SHORT[M["seg_of"][c2]]} '
+                        f'(jarak {dist[c2]:.2f}). Jarak dihitung pada data terstandardisasi.</div>',
                         unsafe_allow_html=True)
             st.markdown('<div class="ch" style="margin-top:12px"><span class="t">Strategi yang disarankan</span></div>'
                         '<ul class="strat">' + "".join(f"<li>{x}</li>" for x in STRATEGY[s]) + "</ul>",
@@ -1135,8 +1090,7 @@ elif page == "model":
     kpi(k2, "compress", DEEP["pink"], "Davies-Bouldin Index", f'{km["DBI"]:.3f}', "Makin kecil makin baik")
     kpi(k3, "verified", DEEP["mint"], "Konsistensi 3 Metode", f'{M["agree"] * 100:.0f}%',
         f'ARI {min(M["ari"].values()):.3f}–{max(M["ari"].values()):.3f}')
-    kpi(k4, "account_tree", DEEP["butter"], "Akurasi Decision Tree", f'{M["acc"]:.2f}',
-        f'CV 5-fold {M["cv"][0]:.3f} ± {M["cv"][1]:.3f}')
+    kpi(k4, "hub", DEEP["butter"], "Calinski-Harabasz", f'{km["CH"]:.1f}', "Makin besar makin baik")
     st.write("")
     ks = k_search(str(DATA_PATH))
     with st.container(key="card_k"):
@@ -1184,18 +1138,22 @@ elif page == "model":
                          column_config={c: st.column_config.NumberColumn(format="%.4f") for c in ["Silhouette", "Davies-Bouldin"]}
                          | {"Calinski-Harabasz": st.column_config.NumberColumn(format="%.2f")})
     with right:
-        with st.container(key="card_imp"):
-            card_header("Variabel paling menentukan", "feature importance Decision Tree")
-            imp = pd.Series(M["importance"]).rename(index=DT_LABELS).sort_values()
-            fig = go.Figure(go.Bar(x=imp.values, y=imp.index, orientation="h",
-                                   marker=dict(color=["#A99BEF" if v > 0 else "#DCD8EA" for v in imp.values], cornerradius=5),
-                                   text=[f"{v:.3f}" for v in imp.values], textposition="outside"))
-            fig.update_xaxes(range=[0, 0.75], showticklabels=False)
+        with st.container(key="card_ari"):
+            card_header("Kesepakatan Antar Metode", "Adjusted Rand Index (1 = sama persis)")
+            ar = pd.Series(M["ari"])
+            fig = go.Figure(go.Bar(x=ar.values, y=ar.index, orientation="h",
+                                   marker=dict(color=["#A99BEF", "#F49AC1", "#7ED3B8"], cornerradius=5),
+                                   text=[f"{v:.3f}" for v in ar.values], textposition="outside",
+                                   hovertemplate="%{y}: %{x:.3f}<extra></extra>"))
+            fig.update_xaxes(range=[0, 1.15], showticklabels=False)
             fig.update_yaxes(gridcolor="rgba(0,0,0,0)")
             show(style(fig, height=200))
-        with st.container(key="card_rules"):
-            card_header("Aturan Segmentasi", "Decision Tree, kedalaman 3")
-            st.dataframe(tree_rules(M), hide_index=True, width="stretch",
-                         column_config={"Aturan": st.column_config.TextColumn(width="large"),
-                                        "Segmen": st.column_config.TextColumn(width="small"),
-                                        "Pelanggan": st.column_config.NumberColumn(width="small")})
+        with st.container(key="card_centers"):
+            card_header("Pusat Segmen", "centroid K-Means dalam satuan asli")
+            cen = M["centers"].copy()
+            cen.insert(0, "Segmen", [SEG_SHORT[M["seg_of"][c]] for c in cen.index])
+            cen.insert(1, "Pelanggan", [int((M["labels"] == c).sum()) for c in cen.index])
+            cen = cen.rename(columns={"Annual_Income": "Pendapatan (k$)", "Spending_Score": "Spending"})
+            st.dataframe(cen, hide_index=True, width="stretch",
+                         column_config={"Pendapatan (k$)": st.column_config.NumberColumn(format="%.2f"),
+                                        "Spending": st.column_config.NumberColumn(format="%.2f")})
